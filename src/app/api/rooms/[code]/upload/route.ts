@@ -22,6 +22,22 @@ export async function POST(
   try {
     const formData = await req.formData();
     const fileEntry = formData.get("file");
+    const rawSender = formData.get("senderName");
+    const rawTitle = formData.get("title");
+    const rawDesc = formData.get("description");
+
+    const senderName =
+      typeof rawSender === "string" && rawSender.trim()
+        ? rawSender.trim().slice(0, 40)
+        : undefined;
+    const title =
+      typeof rawTitle === "string" && rawTitle.trim()
+        ? rawTitle.trim().slice(0, 120)
+        : undefined;
+    const description =
+      typeof rawDesc === "string" && rawDesc.trim()
+        ? rawDesc.trim().slice(0, 1000)
+        : undefined;
 
     if (!(fileEntry instanceof File)) {
       return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
@@ -48,6 +64,9 @@ export async function POST(
       id: crypto.randomUUID(),
       roomCode,
       type: "file",
+      senderName,
+      title,
+      description,
       fileId: uploaded.fileId,
       filename: uploaded.filename,
       size: uploaded.size,

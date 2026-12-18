@@ -50,11 +50,15 @@ interface SupabaseRow {
   room_code: string;
   bangkok_date: string;
   type: "text" | "file";
+  sender_name: string | null;
+  title: string | null;
+  description: string | null;
   text_content: string | null;
   file_id: string | null;
   filename: string | null;
   size: number | null;
   mime_type: string | null;
+  pinned: boolean | null;
   created_at: string;
 }
 
@@ -63,13 +67,25 @@ function mapSupabaseRow(row: SupabaseRow): RoomItem {
     id: row.id,
     roomCode: row.room_code,
     type: row.type,
+    senderName: row.sender_name ?? undefined,
+    title: row.title ?? undefined,
+    description: row.description ?? undefined,
     textContent: row.text_content ?? undefined,
     fileId: row.file_id ?? undefined,
     filename: row.filename ?? undefined,
     size: row.size !== null ? Number(row.size) : undefined,
     mimeType: row.mime_type ?? undefined,
+    pinned: Boolean(row.pinned),
     createdAt: row.created_at,
   };
+}
+
+function sortItems(items: RoomItem[]): RoomItem[] {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
 }
 
 async function supabaseFetch(
@@ -123,7 +139,7 @@ export async function getRoomItems(roomCode: string): Promise<RoomItem[]> {
     const dateKey = getBangkokDateKey();
     const res = await supabaseFetch(
       supa,
-      `droproom_items?room_code=eq.${encodeURIComponent(roomCode)}&bangkok_date=eq.${encodeURIComponent(dateKey)}&order=created_at.desc`
+      `droproom_items?room_code=eq.${encodeURIComponent(roomCode)}&bangkok_date=eq.${encodeURIComponent(dateKey)}&order=pinned.desc,created_at.desc`
     );
     if (!res.ok) {
       throw new Error(`Supabase query failed: ${await res.text()}`);
@@ -137,11 +153,11 @@ export async function getRoomItems(roomCode: string): Promise<RoomItem[]> {
 
   if (redis) {
     const items = await redis.get<RoomItem[]>(key);
-    return Array.isArray(items) ? items : [];
+    return Array.isArray(items) ? sortItems(items) : [];
   }
 
   const store = await readLocalStore();
-  return store[key] ?? [];
+  return sortItems(store[key] ?? []);
 }
 
 export async function addRoomItem(roomCode: string, item: RoomItem): Promise<RoomItem[]> {
@@ -156,11 +172,15 @@ export async function addRoomItem(roomCode: string, item: RoomItem): Promise<Roo
         room_code: roomCode,
         bangkok_date: dateKey,
         type: item.type,
+        sender_name: item.senderName ?? null,
+        title: item.title ?? null,
+        description: item.description ?? null,
         text_content: item.textContent ?? null,
         file_id: item.fileId ?? null,
         filename: item.filename ?? null,
         size: item.size ?? null,
         mime_type: item.mimeType ?? null,
+        pinned: Boolean(item.pinned),
         created_at: item.createdAt,
       }),
     });
@@ -176,14 +196,14 @@ export async function addRoomItem(roomCode: string, item: RoomItem): Promise<Roo
 
   if (redis) {
     const existing = await getRoomItems(roomCode);
-    const updated = [item, ...existing];
+    const updated = sortItems([item, ...existing]);
     await redis.set(key, updated, { ex: ttl });
     return updated;
   }
 
   const store = await readLocalStore();
   const existing = store[key] ?? [];
-  const updated = [item, ...existing];
+  const updated = sortItems([item, ...existing]);
   store[key] = updated;
   await writeLocalStore(store);
   return updated;
@@ -233,6 +253,79 @@ export async function deleteRoomItem(
   store[key] = updated;
   await writeLocalStore(store);
   return { items: updated, removed };
+}
+
+export async function togglePinRoomItem(
+  roomCode: string,
+  itemId: string,
+  pinned: boolean
+): Promise<RoomItem[]> {
+  const supa = getSupabaseConfig();
+  if (supa) {
+    const res = await supabaseFetch(
+      supa,
+      `droproom_items?id=eq.${encodeURIComponent(itemId)}&room_code=eq.${encodeURIComponent(roomCode)}`,
+      {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({ pinned }),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Supabase pin update failed: ${await res.text()}`);
+    }
+    return getRoomItems(roomCode);
+  }
+
+  const key = getRoomKey(roomCode);
+  const ttl = getTtlSecondsUntilBangkokMidnight();
+  const redis = getRedis();
+
+  if (redis) {
+    const existing = await getRoomItems(roomCode);
+    const updated = sortItems(
+      existing.map((i) => (i.id === itemId ? { ...i, pinned } : i))
+    );
+    await redis.set(key, updated, { ex: ttl });
+    return updated;
+  }
+
+  const store = await readLocalStore();
+  const existing = store[key] ?? [];
+  const updated = sortItems(
+    existing.map((i) => (i.id === itemId ? { ...i, pinned } : i))
+  );
+  store[key] = updated;
+  await writeLocalStore(store);
+  return updated;
+}
+
+export async function clearRoomItems(roomCode: string): Promise<RoomItem[]> {
+  const supa = getSupabaseConfig();
+  if (supa) {
+    const dateKey = getBangkokDateKey();
+    const res = await supabaseFetch(
+      supa,
+      `droproom_items?room_code=eq.${encodeURIComponent(roomCode)}&bangkok_date=eq.${encodeURIComponent(dateKey)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      throw new Error(`Supabase clear room failed: ${await res.text()}`);
+    }
+    return [];
+  }
+
+  const key = getRoomKey(roomCode);
+  const redis = getRedis();
+  if (redis) {
+    await redis.del(key);
+    return [];
+  }
+
+  const store = await readLocalStore();
+  delete store[key];
+  await writeLocalStore(store);
+  return [];
 }
 
 /**

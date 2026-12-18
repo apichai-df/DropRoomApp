@@ -5,13 +5,15 @@ import { downloadFileFromDrive } from "@/lib/gdrive";
 export const dynamic = "force-dynamic";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ fileId: string }> }
 ) {
   const { fileId } = await context.params;
   if (!fileId || !/^[A-Za-z0-9_-]+$/.test(fileId)) {
     return NextResponse.json({ error: "Invalid file ID" }, { status: 400 });
   }
+
+  const isInline = req.nextUrl.searchParams.get("inline") === "1";
 
   try {
     const file = await downloadFileFromDrive(fileId);
@@ -22,14 +24,15 @@ export async function GET(
     const webStream = Readable.toWeb(file.stream) as ReadableStream<Uint8Array>;
     const encodedName = encodeURIComponent(file.filename).replace(/'/g, "%27");
     const asciiFallback = file.filename.replace(/[^\x20-\x7E]/g, "_");
+    const disposition = isInline ? "inline" : "attachment";
 
     const headers = new Headers();
     headers.set("Content-Type", file.mimeType || "application/octet-stream");
     headers.set(
       "Content-Disposition",
-      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
+      `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
     );
-    headers.set("Cache-Control", "private, no-store");
+    headers.set("Cache-Control", isInline ? "private, max-age=3600" : "private, no-store");
     if (file.size) {
       headers.set("Content-Length", String(file.size));
     }

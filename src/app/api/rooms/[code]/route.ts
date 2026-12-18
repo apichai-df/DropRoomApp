@@ -1,6 +1,13 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getDatastoreMode, getRoomItems, addRoomItem, deleteRoomItem } from "@/lib/store";
+import {
+  getDatastoreMode,
+  getRoomItems,
+  addRoomItem,
+  deleteRoomItem,
+  togglePinRoomItem,
+  clearRoomItems,
+} from "@/lib/store";
 import { getStorageMode } from "@/lib/gdrive";
 import { isPublicRoom, normalizeRoomCode } from "@/lib/roomCode";
 import { getNextBangkokMidnight } from "@/lib/time";
@@ -39,7 +46,7 @@ export async function POST(
     return NextResponse.json({ error: "Invalid room code" }, { status: 400 });
   }
 
-  let body: { text?: string };
+  let body: { text?: string; senderName?: string; title?: string };
   try {
     body = await req.json();
   } catch {
@@ -54,10 +61,21 @@ export async function POST(
     return NextResponse.json({ error: "Text snippet too long (max 100k chars)" }, { status: 400 });
   }
 
+  const senderName =
+    typeof body.senderName === "string" && body.senderName.trim()
+      ? body.senderName.trim().slice(0, 40)
+      : undefined;
+  const title =
+    typeof body.title === "string" && body.title.trim()
+      ? body.title.trim().slice(0, 120)
+      : undefined;
+
   const item: RoomItem = {
     id: crypto.randomUUID(),
     roomCode,
     type: "text",
+    senderName,
+    title,
     textContent: text,
     createdAt: new Date().toISOString(),
   };
@@ -76,6 +94,12 @@ export async function DELETE(
     return NextResponse.json({ error: "Invalid room code" }, { status: 400 });
   }
 
+  const clearAll = req.nextUrl.searchParams.get("clearAll") === "1";
+  if (clearAll) {
+    const items = await clearRoomItems(roomCode);
+    return NextResponse.json({ items, cleared: true });
+  }
+
   const itemId = req.nextUrl.searchParams.get("itemId");
   if (!itemId) {
     return NextResponse.json({ error: "itemId query param is required" }, { status: 400 });
@@ -87,4 +111,32 @@ export async function DELETE(
   }
 
   return NextResponse.json({ items, removedId: removed.id });
+}
+
+export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ code: string }> }
+) {
+  const { code } = await context.params;
+  const roomCode = normalizeRoomCode(code);
+  if (!roomCode) {
+    return NextResponse.json({ error: "Invalid room code" }, { status: 400 });
+  }
+
+  let body: { itemId?: string; pinned?: boolean };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  if (!body.itemId || typeof body.pinned !== "boolean") {
+    return NextResponse.json(
+      { error: "itemId and pinned boolean are required" },
+      { status: 400 }
+    );
+  }
+
+  const items = await togglePinRoomItem(roomCode, body.itemId, body.pinned);
+  return NextResponse.json({ items });
 }
