@@ -6,6 +6,8 @@ import { normalizeRoomCode } from "@/lib/roomCode";
 
 export const dynamic = "force-dynamic";
 
+const CONCURRENCY = 4;
+
 async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of stream) {
@@ -35,26 +37,42 @@ export async function GET(
     const zip = new JSZip();
     const usedNames = new Map<string, number>();
 
-    for (const item of fileItems) {
-      const file = await downloadFileFromDrive(item.fileId!);
-      if (!file) continue;
+    // Download files in parallel batches to speed up ZIP creation
+    for (let i = 0; i < fileItems.length; i += CONCURRENCY) {
+      const batch = fileItems.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(
+        batch.map(async (item) => {
+          const file = await downloadFileFromDrive(item.fileId!);
+          if (!file) return null;
+          const buffer = await streamToBuffer(file.stream);
+          return {
+            name: item.filename || file.filename || "file",
+            buffer,
+          };
+        })
+      );
 
-      const buffer = await streamToBuffer(file.stream);
-      let baseName = item.filename || file.filename || "file";
-      const count = usedNames.get(baseName) ?? 0;
-      usedNames.set(baseName, count + 1);
-      if (count > 0) {
-        const dotIdx = baseName.lastIndexOf(".");
-        baseName =
-          dotIdx > 0
-            ? `${baseName.slice(0, dotIdx)} (${count})${baseName.slice(dotIdx)}`
-            : `${baseName} (${count})`;
+      for (const entry of results) {
+        if (!entry) continue;
+        let baseName = entry.name;
+        const count = usedNames.get(baseName) ?? 0;
+        usedNames.set(baseName, count + 1);
+        if (count > 0) {
+          const dotIdx = baseName.lastIndexOf(".");
+          baseName =
+            dotIdx > 0
+              ? `${baseName.slice(0, dotIdx)} (${count})${baseName.slice(dotIdx)}`
+              : `${baseName} (${count})`;
+        }
+        zip.file(baseName, entry.buffer);
       }
-
-      zip.file(baseName, buffer);
     }
 
-    const zipUint8 = await zip.generateAsync({ type: "uint8array" });
+    const zipUint8 = await zip.generateAsync({
+      type: "uint8array",
+      compression: "DEFLATE",
+      compressionOptions: { level: 3 },
+    });
 
     return new NextResponse(Buffer.from(zipUint8), {
       status: 200,

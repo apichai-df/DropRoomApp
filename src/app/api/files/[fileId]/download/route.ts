@@ -32,7 +32,10 @@ export async function GET(
       "Content-Disposition",
       `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
     );
-    headers.set("Cache-Control", isInline ? "private, max-age=3600" : "private, no-store");
+    headers.set(
+      "Cache-Control",
+      isInline ? "private, max-age=86400, immutable" : "private, no-store"
+    );
     if (file.size) {
       headers.set("Content-Length", String(file.size));
     }

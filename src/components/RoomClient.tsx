@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -27,23 +28,38 @@ import {
   User,
   X,
   AlertTriangle,
-  Clock,
   Wifi,
   Loader2,
   Maximize2,
 } from "lucide-react";
 import { LanguageToggle } from "@/components/LanguageToggle";
-import { QrCodeModal } from "@/components/QrCodeModal";
-import { UploadModal } from "@/components/UploadModal";
-import { ImageLightboxModal } from "@/components/ImageLightboxModal";
+import { ResetCountdown } from "@/components/ResetCountdown";
 import { useLanguage } from "@/components/LanguageProvider";
 import {
-  formatCountdown,
   formatFileSize,
   formatRelativeTime,
   getNextBangkokMidnight,
 } from "@/lib/time";
 import type { RoomItem, RoomResponse } from "@/types/room";
+
+// Lazy-load heavy modals (e.g. qrcode library) only when opened
+const QrCodeModal = dynamic(
+  () => import("@/components/QrCodeModal").then((m) => m.QrCodeModal),
+  { ssr: false }
+);
+const UploadModal = dynamic(
+  () => import("@/components/UploadModal").then((m) => m.UploadModal),
+  { ssr: false }
+);
+const ImageLightboxModal = dynamic(
+  () =>
+    import("@/components/ImageLightboxModal").then((m) => m.ImageLightboxModal),
+  { ssr: false }
+);
+
+function getItemsSignature(list: RoomItem[]): string {
+  return list.map((i) => `${i.id}:${i.pinned ? 1 : 0}`).join("|");
+}
 
 interface RoomClientProps {
   roomCode: string;
@@ -74,8 +90,9 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
   const [nextResetIso, setNextResetIso] = useState<string>(() =>
     getNextBangkokMidnight().toISOString()
   );
-  const [countdown, setCountdown] = useState<string>("00:00:00");
   const [isConnected, setIsConnected] = useState<boolean>(true);
+  const itemsSigRef = useRef<string>("");
+  const isFetchingRef = useRef<boolean>(false);
   const [storageMode, setStorageMode] = useState<"gdrive" | "local-fallback">("gdrive");
   const [datastoreMode, setDatastoreMode] = useState<
     "supabase" | "redis" | "local-fallback"
@@ -156,8 +173,10 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
     return () => clearTimeout(timer);
   }, [toastMessage]);
 
-  // Fetch room items
+  // Fetch room items with in-flight guard and signature diffing
   const fetchRoom = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`, {
         cache: "no-store",
@@ -169,41 +188,56 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
         const newlyAdded = data.items.filter((i) => !knownIdsRef.current.has(i.id));
         if (newlyAdded.length > 0) {
           const newest = newlyAdded[0];
-          const label = newest.title || newest.filename || newest.textContent?.slice(0, 32) || "";
+          const label =
+            newest.title || newest.filename || newest.textContent?.slice(0, 32) || "";
           showToast(`${t.newItemToast}${label ? `: ${label}` : ""}`);
         }
       }
-      knownIdsRef.current = new Set(data.items.map((i) => i.id));
-      hasLoadedOnceRef.current = true;
 
-      setItems(data.items);
-      setNextResetIso(data.nextResetIso);
-      setStorageMode(data.storageMode);
-      setDatastoreMode(data.datastoreMode);
+      const nextSig = getItemsSignature(data.items);
+      if (nextSig !== itemsSigRef.current) {
+        itemsSigRef.current = nextSig;
+        knownIdsRef.current = new Set(data.items.map((i) => i.id));
+        setItems(data.items);
+      }
+
+      hasLoadedOnceRef.current = true;
+      setNextResetIso((prev) =>
+        prev === data.nextResetIso ? prev : data.nextResetIso
+      );
+      setStorageMode((prev) =>
+        prev === data.storageMode ? prev : data.storageMode
+      );
+      setDatastoreMode((prev) =>
+        prev === data.datastoreMode ? prev : data.datastoreMode
+      );
       setIsConnected(true);
     } catch {
       setIsConnected(false);
+    } finally {
+      isFetchingRef.current = false;
     }
   }, [roomCode, showToast, t.newItemToast]);
 
-  // Initial load + 3s smart polling
+  // Initial load + adaptive 4s smart polling + instant refresh on tab focus
   useEffect(() => {
     fetchRoom();
     const interval = setInterval(() => {
       if (document.visibilityState === "visible") {
         fetchRoom();
       }
-    }, 3000);
-    return () => clearInterval(interval);
+    }, 4000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        fetchRoom();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [fetchRoom]);
-
-  // Live 1s countdown to 00:00 UTC+7
-  useEffect(() => {
-    const update = () => setCountdown(formatCountdown(nextResetIso));
-    update();
-    const timer = setInterval(update, 1000);
-    return () => clearInterval(timer);
-  }, [nextResetIso]);
 
   // Open Upload Modal when files are selected or dropped
   const handleSelectFiles = useCallback(
@@ -261,6 +295,7 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
           throw new Error(errBody.error || t.uploadFailed);
         }
         const data = (await res.json()) as { items: RoomItem[] };
+        itemsSigRef.current = getItemsSignature(data.items);
         knownIdsRef.current = new Set(data.items.map((i) => i.id));
         setItems(data.items);
       }
@@ -365,6 +400,7 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
       });
       if (res.ok) {
         const data = (await res.json()) as { items: RoomItem[] };
+        itemsSigRef.current = getItemsSignature(data.items);
         knownIdsRef.current = new Set(data.items.map((i) => i.id));
         setItems(data.items);
         setTextInput("");
@@ -393,6 +429,7 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
       );
       if (res.ok) {
         const data = (await res.json()) as { items: RoomItem[] };
+        itemsSigRef.current = getItemsSignature(data.items);
         knownIdsRef.current = new Set(data.items.map((i) => i.id));
         setItems(data.items);
       }
@@ -421,6 +458,7 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
         { method: "DELETE" }
       );
       if (res.ok) {
+        itemsSigRef.current = "";
         knownIdsRef.current = new Set();
         setItems([]);
       }
@@ -1069,13 +1107,8 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
               {t.sharedItems} ({filteredItems.length})
             </h2>
 
-            {/* Live Amber Countdown Pill */}
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-xs font-mono">
-              <Clock className="w-3.5 h-3.5" />
-              <span>
-                {t.resetsIn} {countdown}
-              </span>
-            </span>
+            {/* Live Amber Countdown Pill (isolated component) */}
+            <ResetCountdown nextResetIso={nextResetIso} label={t.resetsIn} />
 
             {/* Green Connected Pill */}
             <span
@@ -1336,44 +1369,50 @@ export function RoomClient({ roomCode, isPublic }: RoomClientProps) {
         )}
       </section>
 
-      <QrCodeModal
-        isOpen={isQrOpen}
-        onClose={() => setIsQrOpen(false)}
-        roomCode={roomCode}
-        isPublic={isPublic}
-        shareUrl={shareUrl}
-      />
+      {isQrOpen && (
+        <QrCodeModal
+          isOpen={isQrOpen}
+          onClose={() => setIsQrOpen(false)}
+          roomCode={roomCode}
+          isPublic={isPublic}
+          shareUrl={shareUrl}
+        />
+      )}
 
-      <UploadModal
-        isOpen={isUploadModalOpen}
-        files={pendingFiles}
-        defaultSenderName={senderName}
-        isUploading={isUploading}
-        error={uploadError}
-        onClose={() => {
-          if (!isUploading) {
-            setIsUploadModalOpen(false);
-            setPendingFiles([]);
-            if (fileInputRef.current) fileInputRef.current.value = "";
+      {isUploadModalOpen && (
+        <UploadModal
+          isOpen={isUploadModalOpen}
+          files={pendingFiles}
+          defaultSenderName={senderName}
+          isUploading={isUploading}
+          error={uploadError}
+          onClose={() => {
+            if (!isUploading) {
+              setIsUploadModalOpen(false);
+              setPendingFiles([]);
+              if (fileInputRef.current) fileInputRef.current.value = "";
+            }
+          }}
+          onConfirm={handleConfirmUpload}
+        />
+      )}
+
+      {lightboxItem && (
+        <ImageLightboxModal
+          imageUrl={
+            lightboxItem.fileId
+              ? `/api/files/${encodeURIComponent(lightboxItem.fileId)}/download?inline=1`
+              : null
           }
-        }}
-        onConfirm={handleConfirmUpload}
-      />
-
-      <ImageLightboxModal
-        imageUrl={
-          lightboxItem?.fileId
-            ? `/api/files/${encodeURIComponent(lightboxItem.fileId)}/download?inline=1`
-            : null
-        }
-        downloadUrl={
-          lightboxItem?.fileId
-            ? `/api/files/${encodeURIComponent(lightboxItem.fileId)}/download`
-            : null
-        }
-        title={lightboxItem?.title || lightboxItem?.filename || ""}
-        onClose={() => setLightboxItem(null)}
-      />
+          downloadUrl={
+            lightboxItem.fileId
+              ? `/api/files/${encodeURIComponent(lightboxItem.fileId)}/download`
+              : null
+          }
+          title={lightboxItem.title || lightboxItem.filename || ""}
+          onClose={() => setLightboxItem(null)}
+        />
+      )}
 
       {/* Toast Notification for Incoming Items */}
       {toastMessage && (
